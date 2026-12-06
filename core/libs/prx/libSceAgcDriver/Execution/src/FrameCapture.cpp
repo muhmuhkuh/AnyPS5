@@ -373,6 +373,42 @@ struct FrameCaptureReader::Stream {
     }
 };
 
+namespace {
+
+void mergeHostRanges(std::vector<FrameMemoryChunk>& chunks) {
+    const auto isHost = [&](std::size_t index) { return chunks[index].kind == FrameMemoryKind::Range && chunks[index].rangeKind == FrameRangeKind::Host; };
+    std::vector<std::size_t> host;
+    for (std::size_t index = 0; index < chunks.size(); ++index) {
+        if (isHost(index)) host.push_back(index);
+    }
+    std::stable_sort(host.begin(), host.end(), [&](std::size_t left, std::size_t right) { return chunks[left].address < chunks[right].address; });
+    std::vector<bool> dropped(chunks.size(), false);
+    std::size_t current = 0;
+    bool open = false;
+    for (const auto index : host) {
+        auto& next = chunks[index];
+        if (open) {
+            auto& base = chunks[current];
+            const auto baseEnd = base.address + base.bytes;
+            if (next.address < baseEnd && (next.access & FrameRangeAccess::GpuWritable) == (base.access & FrameRangeAccess::GpuWritable)) {
+                base.bytes = std::max(baseEnd, next.address + next.bytes) - base.address;
+                base.access |= next.access;
+                dropped[index] = true;
+                continue;
+            }
+        }
+        current = index;
+        open = true;
+    }
+    std::size_t kept = 0;
+    for (std::size_t index = 0; index < chunks.size(); ++index) {
+        if (!dropped[index]) chunks[kept++] = chunks[index];
+    }
+    chunks.resize(kept);
+}
+
+}
+
 FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) : memoryPath(directory / FrameCaptureWriter::MemoryName) {
     const auto callsPath = directory / FrameCaptureWriter::CallsName;
     const auto callBytes = readFile(callsPath);
@@ -446,6 +482,7 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
         }
         chunks.push_back(chunk);
     }
+    mergeHostRanges(chunks);
 
     const auto headerPath = directory / FrameCaptureWriter::HeaderName;
     if (std::filesystem::exists(headerPath)) {

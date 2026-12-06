@@ -739,6 +739,39 @@ void testUnsortedHostRanges(const std::filesystem::path& directory) {
     testGpuHostRanges(directory, {first + 0x20000, first});
 }
 
+void testOverlappingHostRanges(const std::filesystem::path& directory, bool conflicting) {
+    const auto page = freeHostAddress(0x10000);
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    std::vector<std::byte> contents(4096);
+    for (std::size_t at = 0; at < contents.size(); ++at) contents[at] = static_cast<std::byte>(at * 5 + 3);
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(page + 1024, 1024, FrameRangeKind::Host, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Gpu | (conflicting ? FrameRangeAccess::GpuWritable : 0));
+    writer.WriteRange(page, 4096, FrameRangeKind::Host, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Gpu);
+    writer.WriteSnapshot(page, contents);
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + ",\"gpu_write_access\" : 1}");
+    const FrameCaptureReader reader(directory);
+    if (conflicting) {
+        bool refused = false;
+        try {
+            restoreMemory(reader);
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()) == "frame replay: overlapping captured ranges";
+        }
+        check(refused, "overlapping host ranges with conflicting GPU write access were accepted");
+        check(GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(page), false) == nullptr, "overlap validation registered a GPU owner");
+        return;
+    }
+    const auto skipped = restoreMemory(reader);
+    check(skipped.bytes == 0, "overlapping legacy host ranges were skipped");
+    check(std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(page)), contents.data(), contents.size()) == 0, "overlapping legacy host ranges lost their contents");
+    for (const auto at : {page, page + 1024, page + 4095}) {
+        const auto owner = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(at), false);
+        check(owner != nullptr && owner->address <= page && page + 4096 <= owner->address + owner->bytes && owner->gpu && !owner->gpuWritable, "overlapping legacy host ranges have no merged GPU owner");
+    }
+}
+
 void testUnwatched() {
     auto* recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "frame recorder is disabled");
@@ -1839,6 +1872,7 @@ int main(int argc, char** argv) {
         else if (mode == "mapper_host_range") testMapperHostRange(directory);
         else if (mode == "host_owner") testHostOwner(directory);
         else if (mode == "unsorted_host_ranges") testUnsortedHostRanges(directory);
+        else if (mode == "overlapping_host_ranges" || mode == "overlapping_host_ranges_conflict") testOverlappingHostRanges(directory, mode.ends_with("_conflict"));
         else if (mode == "gpu_only_range" || mode == "gpu_read_only_range" || mode == "legacy_gpu_range") testGpuWriteAccess(directory, mode);
         else if (mode == "recorded_gpu_write_access") testRecordedGpuWriteAccess(directory);
         else if (mode == "recorded_access_upgrade") testRecordedAccessUpgrade(directory);
